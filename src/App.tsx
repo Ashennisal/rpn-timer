@@ -28,6 +28,14 @@ type RemoteTimerState = {
 };
 
 export default function App() {
+  const serviceTitle = window.location.hostname.includes('fullgrace')
+    ? 'Full Grace Service Timer'
+    : 'RGC Pipeline Service Timer';
+
+  useEffect(() => {
+    document.title = serviceTitle;
+  }, [serviceTitle]);
+
   // Viewer Mode Check
   const isViewer =
     new URLSearchParams(window.location.search).get('view') === 'true' ||
@@ -224,7 +232,7 @@ export default function App() {
       <div className="absolute top-0 left-0 w-full p-6 flex justify-between items-center z-20">
         <div className="flex items-center gap-2">
           <Clock className="w-6 h-6 text-zinc-400" />
-          <span className="font-mono text-sm tracking-widest text-zinc-500 uppercase">RGC Pipeline Service Timer</span>
+          <span className="font-mono text-sm tracking-widest text-zinc-500 uppercase">{serviceTitle.toUpperCase()}</span>
         </div>
         <div className="flex items-center gap-4">
           {!isViewer && (
