@@ -20,6 +20,12 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 
 type TimerState = 'IDLE' | 'RUNNING' | 'PAUSED' | 'OVERAGE';
+type RemoteTimerState = {
+  timeLeft: number;
+  status: TimerState;
+  initialDuration: number;
+  updatedAt: number;
+};
 
 export default function App() {
   // Viewer Mode Check
@@ -41,39 +47,63 @@ export default function App() {
 
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  const lastActionAt = useRef(0);
+  const lastUpdatedAt = useRef(0);
+  const pendingAction = useRef<Promise<void>>(Promise.resolve());
 
-  // WebSocket Sync
-  useEffect(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}`);
-    wsRef.current = ws;
-
-    ws.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      if (data.type === 'SYNC') {
-        const { timeLeft: remoteTime, status: remoteStatus, initialDuration: remoteInitial } = data.state;
-        
-        // Only update if we are a viewer or if the state is different
-        // To avoid loops, we check if the values are actually different
-        setTimeLeft(remoteTime);
-        setStatus(remoteStatus as TimerState);
-        setInitialDuration(remoteInitial);
-      }
-    };
-
-    return () => ws.close();
+  const applyRemoteState = useCallback((state: RemoteTimerState) => {
+    if (
+      !state || !Number.isFinite(state.updatedAt) ||
+      !Number.isFinite(state.timeLeft) || !Number.isFinite(state.initialDuration) ||
+      !['IDLE', 'RUNNING', 'PAUSED'].includes(state.status) ||
+      state.updatedAt < Math.max(lastActionAt.current, lastUpdatedAt.current)
+    ) return;
+    lastUpdatedAt.current = state.updatedAt;
+    setTimeLeft(state.timeLeft);
+    setStatus(state.status);
+    setInitialDuration(state.initialDuration);
   }, []);
 
-  const syncState = useCallback((newState: Partial<{ timeLeft: number, status: string, initialDuration: number }>) => {
-    if (isViewer) return; // Viewers can't sync state back
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: 'UPDATE',
-        state: newState
-      }));
-    }
-  }, [isViewer]);
+  // SSE gives immediate updates; polling also works when a host buffers SSE.
+  useEffect(() => {
+    const poll = async () => {
+      try {
+        const response = await fetch('/api/timer', { cache: 'no-store' });
+        if (response.ok) applyRemoteState(await response.json());
+      } catch (error) {
+        console.error('Failed to fetch timer state', error);
+      }
+    };
+    const events = new EventSource('/api/timer/events');
+    events.onmessage = (event) => {
+      try {
+        applyRemoteState(JSON.parse(event.data));
+      } catch (error) {
+        console.error('Invalid timer event', error);
+      }
+    };
+    void poll();
+    const polling = window.setInterval(poll, 3000);
+    return () => {
+      events.close();
+      window.clearInterval(polling);
+    };
+  }, [applyRemoteState]);
+
+  const syncState = useCallback((newState: { timeLeft: number; status: TimerState; initialDuration: number }) => {
+    if (isViewer) return;
+    const updatedAt = Math.max(Date.now(), lastUpdatedAt.current + 1, lastActionAt.current + 1);
+    lastActionAt.current = updatedAt;
+    pendingAction.current = pendingAction.current.then(async () => {
+      const response = await fetch('/api/timer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...newState, updatedAt }),
+      });
+      if (!response.ok) throw new Error(`Timer update failed: ${response.status}`);
+      applyRemoteState(await response.json());
+    }).catch((error) => console.error('Failed to update timer state', error));
+  }, [isViewer, applyRemoteState]);
 
   // Format time as MM:SS
   const formatTime = (totalSeconds: number) => {
@@ -122,14 +152,14 @@ export default function App() {
   const pauseTimer = () => {
     if (isViewer) return;
     setStatus('PAUSED');
-    syncState({ status: 'PAUSED', timeLeft });
+    syncState({ status: 'PAUSED', timeLeft, initialDuration });
   };
 
   const resetTimer = () => {
     if (isViewer) return;
     setStatus('IDLE');
     setTimeLeft(initialDuration);
-    syncState({ status: 'IDLE', timeLeft: initialDuration });
+    syncState({ status: 'IDLE', timeLeft: initialDuration, initialDuration });
     if (timerRef.current) clearInterval(timerRef.current);
   };
 
@@ -138,7 +168,7 @@ export default function App() {
     setStatus('IDLE');
     setTimeLeft(0);
     setShowSettings(true);
-    syncState({ status: 'IDLE', timeLeft: 0 });
+    syncState({ status: 'IDLE', timeLeft: 0, initialDuration });
     if (timerRef.current) clearInterval(timerRef.current);
   };
 
@@ -147,10 +177,6 @@ export default function App() {
       timerRef.current = setInterval(() => {
         setTimeLeft((prev) => {
           const next = prev - 1;
-          // Only admin broadcasts the tick to keep everyone in sync
-          if (!isViewer && next % 5 === 0) { // Sync every 5 seconds to reduce traffic, or every second if preferred
-             syncState({ timeLeft: next, status: 'RUNNING' });
-          }
           return next;
         });
       }, 1000);
@@ -161,7 +187,7 @@ export default function App() {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [status, isViewer, syncState]);
+  }, [status]);
 
   // Handle Fullscreen
   const toggleFullScreen = () => {

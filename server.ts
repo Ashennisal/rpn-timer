@@ -1,61 +1,147 @@
 import express from "express";
+import fs from "fs";
 import { createServer } from "http";
-import { WebSocketServer, WebSocket } from "ws";
-import { createServer as createViteServer } from "vite";
 import path from "path";
 import { fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const STATE_FILE = path.join(process.cwd(), "timer-state.json");
+
+type TimerStatus = "IDLE" | "RUNNING" | "PAUSED";
+type TimerState = {
+  timeLeft: number;
+  status: TimerStatus;
+  initialDuration: number;
+  endTime: number | null;
+  updatedAt: number;
+};
+
+function loadState(): TimerState | null {
+  try {
+    const state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    if (
+      !state ||
+      !["IDLE", "RUNNING", "PAUSED"].includes(state.status) ||
+      !Number.isFinite(state.timeLeft) ||
+      !Number.isFinite(state.initialDuration) ||
+      !Number.isFinite(state.updatedAt) ||
+      !(state.endTime === null || Number.isFinite(state.endTime))
+    ) {
+      throw new Error("Invalid timer state");
+    }
+    return state as TimerState;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.error("Failed to load timer state", error);
+    }
+    return null;
+  }
+}
+
+function saveState(state: TimerState): boolean {
+  try {
+    fs.writeFileSync(`${STATE_FILE}.tmp`, JSON.stringify(state));
+    fs.renameSync(`${STATE_FILE}.tmp`, STATE_FILE);
+    return true;
+  } catch (error) {
+    console.error("Failed to save timer state", error);
+    return false;
+  }
+}
 
 async function startServer() {
   const app = express();
   const server = createServer(app);
-  const wss = new WebSocketServer({ server });
+  app.use(express.json());
 
-  // Timer State
-  let timerState = {
+  let timerState: TimerState = loadState() ?? {
     timeLeft: 0,
     status: "IDLE",
     initialDuration: 0,
-    lastUpdate: Date.now(),
+    endTime: null,
+    updatedAt: Date.now(),
   };
 
-  // Broadcast to all clients
-  const broadcast = (data: any) => {
-    const message = JSON.stringify(data);
-    wss.clients.forEach((client) => {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(message);
-      }
-    });
+  const syncFromDisk = () => {
+    const diskState = loadState();
+    if (diskState && diskState.updatedAt > timerState.updatedAt) {
+      timerState = diskState;
+    }
   };
 
-  wss.on("connection", (ws) => {
-    // Send current state to new connection
-    ws.send(JSON.stringify({ type: "SYNC", state: timerState }));
-
-    ws.on("message", (message) => {
-      try {
-        const data = JSON.parse(message.toString());
-        if (data.type === "UPDATE") {
-          timerState = { ...timerState, ...data.state, lastUpdate: Date.now() };
-          // Broadcast update to everyone except sender (optional, but let's broadcast to all for simplicity)
-          broadcast({ type: "SYNC", state: timerState });
-        }
-      } catch (e) {
-        console.error("Failed to parse WS message", e);
-      }
-    });
+  const snapshot = (): TimerState => ({
+    ...timerState,
+    timeLeft:
+      timerState.status === "RUNNING" && timerState.endTime !== null
+        ? Math.ceil((timerState.endTime - Date.now()) / 1000)
+        : timerState.timeLeft,
   });
 
-  // API routes
-  app.get("/api/health", (req, res) => {
+  const subscribers = new Set<express.Response>();
+  const broadcast = () => {
+    const event = `data: ${JSON.stringify(snapshot())}\n\n`;
+    for (const response of subscribers) response.write(event);
+  };
+
+  app.get("/api/health", (_req, res) => {
     res.json({ status: "ok" });
   });
 
-  // Vite middleware for development
+  app.get("/api/timer", (_req, res) => {
+    syncFromDisk();
+    res.json(snapshot());
+  });
+
+  app.post("/api/timer", (req, res) => {
+    syncFromDisk();
+    const { status, timeLeft, initialDuration, updatedAt } = req.body ?? {};
+    if (
+      !["IDLE", "RUNNING", "PAUSED"].includes(status) ||
+      !Number.isFinite(timeLeft) ||
+      !Number.isFinite(initialDuration)
+    ) {
+      res.status(400).json({ error: "Invalid timer state" });
+      return;
+    }
+
+    const now = Date.now();
+    const nextState: TimerState = {
+      status,
+      initialDuration,
+      timeLeft: status === "PAUSED" && timerState.status === "RUNNING"
+        ? snapshot().timeLeft
+        : timeLeft,
+      endTime: status === "RUNNING" ? now + timeLeft * 1000 : null,
+      updatedAt: Math.max(now, timerState.updatedAt + 1, Number.isFinite(updatedAt) ? updatedAt : 0),
+    };
+    if (!saveState(nextState)) {
+      res.status(500).json({ error: "Failed to save timer state" });
+      return;
+    }
+    timerState = nextState;
+    broadcast();
+    res.json(snapshot());
+  });
+
+  app.get("/api/timer/events", (req, res) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders();
+    syncFromDisk();
+    subscribers.add(res);
+    res.write(`data: ${JSON.stringify(snapshot())}\n\n`);
+    req.on("close", () => subscribers.delete(res));
+  });
+
+  setInterval(() => {
+    syncFromDisk();
+    broadcast();
+  }, 1000);
+
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -63,7 +149,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(path.join(__dirname, "dist")));
-    app.get("*", (req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(__dirname, "dist", "index.html"));
     });
   }
